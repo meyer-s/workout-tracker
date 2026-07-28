@@ -220,12 +220,16 @@ The current dashboard can evolve into:
 
 ## Migration Path From Current App
 
-1. Move static workout and weekly target arrays into seed scripts
-2. Add a backend with PostgreSQL + Prisma
-3. Store one client record for the current user
-4. Replace localStorage with API-backed persistence
+The frontend now persists a versioned v2 envelope with a canonical workout list per client. It also migrates the older seed/import/edit overlay shape on load. That gives a cleaner boundary for a future API:
+
+1. Move the static workout and weekly target arrays into database seed scripts
+2. Map the v2 client/workout records to PostgreSQL + Prisma models
+3. Replace the local repository read/write calls with API requests
+4. Move embedded workout revision history into a dedicated audit table
 5. Add authentication and trainer/client ownership rules
-6. Add audit history for edits and trainer-note imports
+6. Add attachment storage for original notes and scans
+
+Do not recreate the previous frontend layering of `workouts`, `importedWorkouts`, and `editedWorkoutRecords`. Imports and edits now resolve into canonical workout records while retaining raw source text and revision history.
 
 ## Next Recommended Build Step
 
