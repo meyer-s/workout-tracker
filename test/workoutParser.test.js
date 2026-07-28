@@ -107,6 +107,29 @@ Plank @ 1:15`);
   ]);
 });
 
+test("attaches rep-only and time-only set rows to the preceding exercise", () => {
+  const result = parseTrainerWorkoutNotes(`Workout 17 (4/27)
+Main
+Goblet Squat
+3x10
+RDL
+10, 10, 8
+Plank
+45 sec, 40 sec`);
+
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.workouts[0].circuits[0].items, [
+    "Goblet Squat — 3x10",
+    "RDL — 10, 10, 8",
+    "Plank — 45 sec, 40 sec",
+  ]);
+
+  const exercises = result.workouts[0].circuits[0].items.map(parseExercise);
+  assert.equal(exercises[0].totalCountVolume, 30);
+  assert.equal(exercises[1].totalCountVolume, 28);
+  assert.equal(exercises[2].totalTimeVolume, 85);
+});
+
 test("preserves the source note and a stable identity", () => {
   const note = `Session 13 Apr 20
 Circuit 1

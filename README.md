@@ -57,12 +57,15 @@ The trainer intake parser is tolerant of common real-world note styles, includin
 
 Parsed workouts are stored in a versioned local browser store so imported sessions persist between reloads. Older import/edit overlays are migrated into one canonical workout list per client. Imports with the same workout number and date are reported as duplicates or conflicts instead of silently overwriting existing data.
 
+When the parser version changes, saved trainer-note imports with retained source text are reparsed once on load. The app preserves manual edits, keeps the prior parsed structure in revision history, retains an existing year when the note only included month/day, and refuses any reparse that would collide with another workout. **Reprocess imports** in the client header can run the same safe backfill again and reports imports whose original notes are unavailable.
+
 The canonical workout record keeps:
 
 - a stable workout ID and ISO performance date
 - the original trainer note
 - normalized sections and exercise lines
 - source and parser-confidence metadata
+- the parser version and latest backfill timestamp
 - edit revision history for restoring the previous version
 
 ## Tests

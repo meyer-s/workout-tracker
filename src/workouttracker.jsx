@@ -38,6 +38,7 @@ import {
   LEGACY_CLIENT_STORE_STORAGE_KEY,
   LEGACY_EDITED_WORKOUT_STORAGE_KEY,
   LEGACY_TRAINER_IMPORT_STORAGE_KEY,
+  backfillImportedWorkouts,
   createBlankClient,
   createSeedClient,
   mergeImportedWorkouts,
@@ -2178,6 +2179,12 @@ export default function TrainingLogDashboard() {
       const normalizedStore = normalizeClientStore(parsedStore, seedClient);
       setClients(normalizedStore.clients);
       setActiveClientId(normalizedStore.activeClientId);
+      if (normalizedStore.backfillReport.processed > 0) {
+        const changedLabel = normalizedStore.backfillReport.updated > 0
+          ? ` ${normalizedStore.backfillReport.updated} workout structure${normalizedStore.backfillReport.updated === 1 ? " was" : "s were"} corrected.`
+          : "";
+        setClientMessage(`Reprocessed ${normalizedStore.backfillReport.processed} saved trainer-note import${normalizedStore.backfillReport.processed === 1 ? "" : "s"} with the current parser.${changedLabel}`);
+      }
     } catch (error) {
       setClients([seedClient]);
       setActiveClientId(seedClient.id);
@@ -2374,6 +2381,37 @@ export default function TrainingLogDashboard() {
     setIntakeMessage(`Import complete: ${importParts.join(" · ")}.`);
   };
 
+  const reprocessSavedImports = () => {
+    const result = backfillImportedWorkouts(activeClient?.workouts ?? [], { force: true });
+    setActiveTab("intake");
+    setIsMobileNavOpen(false);
+    updateActiveClient((client) => ({
+      ...client,
+      workouts: result.workouts,
+    }));
+
+    const { report } = result;
+    if (report.eligible === 0) {
+      setIntakeMessage("No saved trainer-note imports are available to reprocess.");
+      setIntakeError("");
+      return;
+    }
+
+    const messageParts = [
+      `${report.processed} reprocessed`,
+      report.updated > 0 ? `${report.updated} corrected` : "",
+      report.unchanged > 0 ? `${report.unchanged} already parsed consistently` : "",
+      report.skippedManualEdits > 0 ? `${report.skippedManualEdits} manual edit${report.skippedManualEdits === 1 ? "" : "s"} preserved` : "",
+    ].filter(Boolean);
+    setIntakeMessage(`Saved import backfill: ${messageParts.join(" · ")}.`);
+
+    const issueParts = [
+      report.missingSourceNotes > 0 ? `${report.missingSourceNotes} older import${report.missingSourceNotes === 1 ? "" : "s"} could not be reparsed because its original note was not retained` : "",
+      report.failures.length > 0 ? `${report.failures.length} import${report.failures.length === 1 ? "" : "s"} could not be safely reparsed` : "",
+    ].filter(Boolean);
+    setIntakeError(issueParts.join(". "));
+  };
+
   const beginWorkoutEdit = (workout) => {
     setEditingWorkoutKey(getWorkoutKey(workout));
     setEditingDraft(createWorkoutDraft(workout));
@@ -2445,6 +2483,8 @@ export default function TrainingLogDashboard() {
       rawNote: existingWorkout?.rawNote,
       sourceConfidence: existingWorkout?.sourceConfidence,
       parseWarnings: existingWorkout?.parseWarnings,
+      parserVersion: existingWorkout?.parserVersion,
+      backfilledAt: existingWorkout?.backfilledAt,
       revisionHistory: [
         ...(existingWorkout?.revisionHistory ?? []),
         { updatedAt: now, workout: previousSnapshot },
@@ -2661,6 +2701,13 @@ export default function TrainingLogDashboard() {
                   style={{ border: `1px solid ${theme.borderStrong}`, background: theme.accent, color: "#f4f6f1", borderRadius: 12, padding: "9px 12px", cursor: "pointer", fontWeight: 700, whiteSpace: "nowrap" }}
                 >
                   Upload
+                </button>
+                <button
+                  type="button"
+                  onClick={reprocessSavedImports}
+                  style={{ border: `1px solid ${theme.border}`, background: theme.surface, color: theme.text, borderRadius: 12, padding: "9px 12px", cursor: "pointer", fontWeight: 700, whiteSpace: "nowrap" }}
+                >
+                  Reprocess imports
                 </button>
               </div>
               {isClientAddMode ? (
