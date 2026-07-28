@@ -1,10 +1,17 @@
-import { dedupeWorkouts, getWorkoutNaturalKey, sanitizeWorkout } from "./workoutParser.js";
+import {
+  CURRENT_WORKOUT_PARSER_VERSION,
+  dedupeWorkouts,
+  getWorkoutNaturalKey,
+  normalizeDateInput,
+  parseTrainerWorkoutBlock,
+  sanitizeWorkout,
+} from "./workoutParser.js";
 
 const DEFAULT_CLIENT_ID = "client-steven";
 const DEFAULT_CALORIE_THRESHOLD_PERCENT = 40;
 const DEFAULT_ZONE_THRESHOLD_PERCENT = 90;
 
-export const CLIENT_STORE_VERSION = 2;
+export const CLIENT_STORE_VERSION = 3;
 export const CLIENT_STORE_STORAGE_KEY = "workout-tracker-store-v2";
 export const LEGACY_CLIENT_STORE_STORAGE_KEY = "workout-tracker-clients-v1";
 export const LEGACY_TRAINER_IMPORT_STORAGE_KEY = "workout-tracker-imported-workouts-v1";
@@ -100,6 +107,149 @@ function workoutSnapshot(workout) {
   return { ...sanitized, revisionHistory: [] };
 }
 
+function canonicalWorkoutValue(workout) {
+  return JSON.stringify({
+    workout: workout.workout,
+    performedOn: workout.performedOn,
+    title: workout.title,
+    circuits: workout.circuits.map((circuit) => ({
+      name: circuit.name,
+      items: circuit.items,
+    })),
+    sourceConfidence: workout.sourceConfidence,
+    parseWarnings: workout.parseWarnings,
+  });
+}
+
+function hasExplicitWorkoutNumber(rawNote) {
+  return /\b(?:workout|session|day)\s*#?\s*\d+\b/i.test(rawNote);
+}
+
+function hasExplicitYear(rawNote) {
+  return /\b(?:19|20)\d{2}\b/.test(rawNote);
+}
+
+function createBackfillReport() {
+  return {
+    eligible: 0,
+    processed: 0,
+    updated: 0,
+    unchanged: 0,
+    alreadyCurrent: 0,
+    skippedManualEdits: 0,
+    missingSourceNotes: 0,
+    failures: [],
+  };
+}
+
+function combineBackfillReports(reports) {
+  return reports.reduce((combined, report) => ({
+    eligible: combined.eligible + report.eligible,
+    processed: combined.processed + report.processed,
+    updated: combined.updated + report.updated,
+    unchanged: combined.unchanged + report.unchanged,
+    alreadyCurrent: combined.alreadyCurrent + report.alreadyCurrent,
+    skippedManualEdits: combined.skippedManualEdits + report.skippedManualEdits,
+    missingSourceNotes: combined.missingSourceNotes + report.missingSourceNotes,
+    failures: [...combined.failures, ...report.failures],
+  }), createBackfillReport());
+}
+
+export function backfillImportedWorkouts(workoutList = [], options = {}) {
+  const force = Boolean(options.force);
+  const now = String(options.now || new Date().toISOString());
+  const workouts = dedupeWorkouts(workoutList);
+  const report = createBackfillReport();
+  const occupiedNaturalKeys = new Map(
+    workouts.map((workout) => [getWorkoutNaturalKey(workout), workout.id]),
+  );
+
+  const backfilledWorkouts = workouts.map((workout) => {
+    if (workout.source === "manual_edit") {
+      if (workout.rawNote) report.skippedManualEdits += 1;
+      return workout;
+    }
+    if (workout.source !== "trainer_note_import") return workout;
+
+    report.eligible += 1;
+    if (!force && Number(workout.parserVersion) >= CURRENT_WORKOUT_PARSER_VERSION) {
+      report.alreadyCurrent += 1;
+      return workout;
+    }
+
+    const rawNote = String(workout.rawNote || "").trim();
+    if (!rawNote) {
+      report.missingSourceNotes += 1;
+      return workout;
+    }
+
+    const parsed = parseTrainerWorkoutBlock(rawNote, Number(workout.workout) || 1);
+    if (parsed.errors.length > 0) {
+      report.failures.push({
+        workoutId: workout.id,
+        workout: workout.workout,
+        date: workout.date,
+        reason: parsed.errors.join(" "),
+      });
+      return workout;
+    }
+
+    const reparsed = parsed.workout;
+    const preserveStoredYear = !hasExplicitYear(rawNote)
+      && normalizeDateInput(reparsed.performedOn || reparsed.date) === normalizeDateInput(workout.performedOn || workout.date);
+    const candidateBase = {
+      ...reparsed,
+      id: workout.id,
+      workout: hasExplicitWorkoutNumber(rawNote) ? reparsed.workout : workout.workout,
+      performedOn: preserveStoredYear ? workout.performedOn : reparsed.performedOn,
+      source: "trainer_note_import",
+      rawNote: workout.rawNote,
+      parserVersion: CURRENT_WORKOUT_PARSER_VERSION,
+      backfilledAt: now,
+      createdAt: workout.createdAt,
+    };
+    const candidateNaturalKey = getWorkoutNaturalKey(candidateBase);
+    const existingOwnerId = occupiedNaturalKeys.get(candidateNaturalKey);
+    if (existingOwnerId && existingOwnerId !== workout.id) {
+      report.failures.push({
+        workoutId: workout.id,
+        workout: workout.workout,
+        date: workout.date,
+        reason: "The reparsed workout number and date collide with another saved workout.",
+      });
+      return workout;
+    }
+
+    const structureChanged = canonicalWorkoutValue(workout) !== canonicalWorkoutValue(candidateBase);
+    const revisionHistory = structureChanged
+      ? [
+        ...(workout.revisionHistory ?? []),
+        { updatedAt: now, workout: workoutSnapshot(workout) },
+      ]
+      : workout.revisionHistory;
+    const candidate = sanitizeWorkout({
+      ...candidateBase,
+      updatedAt: structureChanged ? now : workout.updatedAt,
+      revisionHistory,
+    }, Number(workout.workout) || 1);
+
+    const previousNaturalKey = getWorkoutNaturalKey(workout);
+    if (previousNaturalKey !== candidateNaturalKey) {
+      occupiedNaturalKeys.delete(previousNaturalKey);
+      occupiedNaturalKeys.set(candidateNaturalKey, workout.id);
+    }
+    report.processed += 1;
+    if (structureChanged) report.updated += 1;
+    else report.unchanged += 1;
+    return candidate;
+  });
+
+  return {
+    workouts: dedupeWorkouts(backfilledWorkouts),
+    report,
+  };
+}
+
 function migrateWorkoutLayers(client, fallback) {
   const fallbackWorkouts = Array.isArray(fallback?.workouts) ? fallback.workouts : [];
   const storedWorkouts = Array.isArray(client?.workouts) ? client.workouts : fallbackWorkouts;
@@ -140,19 +290,7 @@ function migrateWorkoutLayers(client, fallback) {
     else workouts.push(edited);
   });
 
-  return dedupeWorkouts(workouts);
-}
-
-function canonicalWorkoutValue(workout) {
-  return JSON.stringify({
-    workout: workout.workout,
-    performedOn: workout.performedOn,
-    title: workout.title,
-    circuits: workout.circuits.map((circuit) => ({
-      name: circuit.name,
-      items: circuit.items,
-    })),
-  });
+  return backfillImportedWorkouts(workouts);
 }
 
 export function mergeImportedWorkouts(existingWorkouts = [], incomingWorkouts = []) {
@@ -228,37 +366,48 @@ export function createBlankClient(name) {
   };
 }
 
-export function normalizeClientRecord(client, fallback) {
+function normalizeClientRecordWithReport(client, fallback) {
+  const migration = migrateWorkoutLayers(client, fallback);
   return {
-    schemaVersion: CLIENT_STORE_VERSION,
-    id: String(client?.id || fallback?.id || createId()),
-    name: String(client?.name || fallback?.name || "Untitled client").trim() || "Untitled client",
-    notes: String(client?.notes ?? fallback?.notes ?? "").trim(),
-    workouts: migrateWorkoutLayers(client, fallback),
-    weeklyTargets: normalizeWeeklyTargets(
-      Array.isArray(client?.weeklyTargets)
-        ? client.weeklyTargets
-        : Array.isArray(fallback?.weeklyTargets) ? fallback.weeklyTargets : [],
-    ),
-    exerciseImpactOverrides: normalizeExerciseImpactOverrides(client?.exerciseImpactOverrides ?? fallback?.exerciseImpactOverrides),
-    trainerNotes: String(client?.trainerNotes ?? ""),
+    client: {
+      schemaVersion: CLIENT_STORE_VERSION,
+      id: String(client?.id || fallback?.id || createId()),
+      name: String(client?.name || fallback?.name || "Untitled client").trim() || "Untitled client",
+      notes: String(client?.notes ?? fallback?.notes ?? "").trim(),
+      workouts: migration.workouts,
+      weeklyTargets: normalizeWeeklyTargets(
+        Array.isArray(client?.weeklyTargets)
+          ? client.weeklyTargets
+          : Array.isArray(fallback?.weeklyTargets) ? fallback.weeklyTargets : [],
+      ),
+      exerciseImpactOverrides: normalizeExerciseImpactOverrides(client?.exerciseImpactOverrides ?? fallback?.exerciseImpactOverrides),
+      trainerNotes: String(client?.trainerNotes ?? ""),
+    },
+    backfillReport: migration.report,
   };
 }
 
+export function normalizeClientRecord(client, fallback) {
+  return normalizeClientRecordWithReport(client, fallback).client;
+}
+
 export function normalizeClientStore(storedStore, seedClient) {
-  const fallbackSeed = normalizeClientRecord(seedClient, seedClient);
+  const fallbackSeedResult = normalizeClientRecordWithReport(seedClient, seedClient);
+  const fallbackSeed = fallbackSeedResult.client;
   const storedClients = Array.isArray(storedStore)
     ? storedStore
     : Array.isArray(storedStore?.clients) ? storedStore.clients : [];
-  const normalizedClients = storedClients.length > 0
-    ? storedClients.map((client) => normalizeClientRecord(
+  const normalizedResults = storedClients.length > 0
+    ? storedClients.map((client) => normalizeClientRecordWithReport(
       client,
       client?.id === fallbackSeed.id ? fallbackSeed : undefined,
     ))
-    : [fallbackSeed];
+    : [fallbackSeedResult];
+  const normalizedClients = normalizedResults.map((result) => result.client);
 
   if (!normalizedClients.some((client) => client.id === fallbackSeed.id)) {
     normalizedClients.unshift(fallbackSeed);
+    normalizedResults.unshift(fallbackSeedResult);
   }
 
   const requestedActiveClientId = !Array.isArray(storedStore) ? String(storedStore?.activeClientId || "") : "";
@@ -270,6 +419,7 @@ export function normalizeClientStore(storedStore, seedClient) {
     version: CLIENT_STORE_VERSION,
     activeClientId,
     clients: normalizedClients,
+    backfillReport: combineBackfillReports(normalizedResults.map((result) => result.backfillReport)),
   };
 }
 

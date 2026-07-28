@@ -82,6 +82,8 @@ One workout session per client per date.
 - `title`
 - `source` (`seed`, `trainer_note_import`, `manual_edit`, `api`)
 - `source_confidence`
+- `parser_version`
+- `backfilled_at`
 - `trainer_note_raw` nullable
 - `session_notes`
 - `created_at`
@@ -220,10 +222,10 @@ The current dashboard can evolve into:
 
 ## Migration Path From Current App
 
-The frontend now persists a versioned v2 envelope with a canonical workout list per client. It also migrates the older seed/import/edit overlay shape on load. That gives a cleaner boundary for a future API:
+The frontend now persists a versioned v3 envelope with a canonical workout list per client. It migrates the older seed/import/edit overlay shape on load and safely reparses retained trainer notes when the parser version changes. That gives a cleaner boundary for a future API:
 
 1. Move the static workout and weekly target arrays into database seed scripts
-2. Map the v2 client/workout records to PostgreSQL + Prisma models
+2. Map the v3 client/workout records to PostgreSQL + Prisma models
 3. Replace the local repository read/write calls with API requests
 4. Move embedded workout revision history into a dedicated audit table
 5. Add authentication and trainer/client ownership rules

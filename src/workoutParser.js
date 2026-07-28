@@ -2,6 +2,8 @@ import { EXERCISE_CATALOG_SOURCE_URL, resolveCatalogExercise } from "./exerciseC
 
 const CURRENT_YEAR = new Date().getFullYear();
 
+export const CURRENT_WORKOUT_PARSER_VERSION = 2;
+
 function stableHash(value) {
   let hash = 2166136261;
   for (let index = 0; index < value.length; index += 1) {
@@ -261,6 +263,8 @@ export function isLikelyCircuitHeader(value) {
   const trimmed = value.trim().replace(/:$/, "");
   const normalized = normalizeText(trimmed);
   if (!trimmed) return false;
+  const catalogMatch = resolveCatalogExercise(trimmed);
+  if (catalogMatch?.matchType === "exact" || catalogMatch?.matchType === "alias") return false;
   if (/^(?:block|circuit|section|series|pairing|tri set|giant set|warm up|warmup|cool down|cooldown|core|super set|superset|drop set|accessory|bonus|abdominal|abs\b|progressive overload|finisher|strength|mobility|conditioning|upper\b|lower\b)/.test(normalized)) return true;
   if (/^\d+\s+round(?:s|\b)/.test(normalized)) return true;
   if (looksLikeExerciseDetail(trimmed)) return false;
@@ -321,6 +325,12 @@ export function normalizeTrainerExerciseLine(value) {
 
   normalized = normalized.replace(/\bbody ?weight\b/gi, "BW");
   normalized = normalized.replace(/(\d+)\s*lns\b/gi, "$1lbs"); // fix common typo
+  const measurementSeries = String.raw`\d+(?::\d+|(?:\.\d+)?(?:\/\d+)?)(?:\s*(?:seconds?|secs?|s|minutes?|mins?|m))?(?:\s*,\s*\d+(?::\d+|(?:\.\d+)?(?:\/\d+)?)(?:\s*(?:seconds?|secs?|s|minutes?|mins?|m))?)*`;
+  if (new RegExp(`^${measurementSeries}$`, "i").test(normalized)) {
+    normalized = `BW @ ${normalized}`;
+  } else {
+    normalized = normalized.replace(new RegExp(`(—\\s*)(${measurementSeries})$`, "i"), "$1BW @ $2");
+  }
   normalized = normalized.replace(/\b(\d+)\s+sets?\s*(?:of|x)?\s*(\d+(?:\/\d+)?)(\s*(?:seconds?|secs?|s|minutes?|mins?|m)\b)?/gi, (_, sets, reps, unit = "") => {
     const safeSetCount = Math.min(Number(sets), 12);
     const measurement = `${reps}${unit}`.trim();
@@ -483,6 +493,10 @@ export function sanitizeWorkout(workout, fallbackNumber) {
       : Number.isFinite(Number(workout.sourceConfidence)) ? Number(workout.sourceConfidence) : null,
     rawNote,
     parseWarnings: Array.isArray(workout?.parseWarnings) ? workout.parseWarnings.map(String).filter(Boolean) : [],
+    parserVersion: workout?.parserVersion === null || workout?.parserVersion === undefined || workout?.parserVersion === ""
+      ? null
+      : Number.isFinite(Number(workout.parserVersion)) ? Math.max(0, Math.floor(Number(workout.parserVersion))) : null,
+    backfilledAt: String(workout?.backfilledAt || ""),
     createdAt: String(workout?.createdAt || ""),
     updatedAt: String(workout?.updatedAt || ""),
     revisionHistory,
@@ -511,11 +525,14 @@ export function isVariationLine(line) {
   const trimmed = line.trim();
   if (!trimmed) return false;
   const loadPrefix = /^(?:\d+(?:\.\d+)?\s*(?:lb[s]?|lns|kg)\b|(?:bi|uni|alt|single|double)?\s*BW\b|Lvl\s*\d+|Red\b|Blue\b|Green\b|Purple\b|Black\b|Yellow\b|Orange\b|Pink\b)/i;
+  const repOrTimeSeries = /^\d+(?::\d+|(?:\.\d+)?(?:\/\d+)?)(?:\s*(?:seconds?|secs?|s|minutes?|mins?|m))?(?:\s*,\s*\d+(?::\d+|(?:\.\d+)?(?:\/\d+)?)(?:\s*(?:seconds?|secs?|s|minutes?|mins?|m))?)*$/i;
+  const setShorthand = /^\d+\s*[xX]\s*\d+(?:\/\d+)?(?:\s*(?:seconds?|secs?|s|minutes?|mins?|m))?$/i;
   if (trimmed.includes("@")) {
     const beforeAt = trimmed.slice(0, trimmed.indexOf("@")).trim();
     return !beforeAt || loadPrefix.test(beforeAt);
   }
   if (loadPrefix.test(trimmed)) return true;
+  if (repOrTimeSeries.test(trimmed) || setShorthand.test(trimmed)) return true;
   return false;
 }
 
@@ -652,6 +669,7 @@ export function parseTrainerWorkoutBlock(blockText, fallbackWorkoutNumber) {
     sourceConfidence,
     rawNote: blockText.trim(),
     parseWarnings,
+    parserVersion: CURRENT_WORKOUT_PARSER_VERSION,
   }, fallbackWorkoutNumber);
   const errors = [];
   if (!workout.date) errors.push("Missing date. Use `4/12` or `Date: 4/12`.");
