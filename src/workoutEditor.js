@@ -1,7 +1,7 @@
-import { sanitizeWorkout } from "./workoutParser";
+import { sanitizeWorkout } from "./workoutParser.js";
 
 export function getWorkoutKey(workout) {
-  return `${workout.workout}-${workout.date}`;
+  return String(workout?.id || `${workout?.workout}-${workout?.date}`);
 }
 
 export function createWorkoutDraft(workout) {

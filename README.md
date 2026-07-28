@@ -36,7 +36,12 @@ This repository is configured to deploy to GitHub Pages from `main` using GitHub
 
 ## Key Files
 
-- `src/workouttracker.jsx` — main dashboard UI, parsing helpers, and analytics logic
+- `src/workouttracker.jsx` — main dashboard UI and seed archive
+- `src/exerciseCatalog.js` — normalized Courage Corner catalog snapshot and trainer-note aliases
+- `src/workoutParser.js` — trainer-note recognition and workout normalization
+- `src/clientStore.js` — versioned client storage, legacy migration, and import conflict handling
+- `src/workoutAnalytics.js` — derived workout, exercise, taxonomy, and growth data
+- `test/` — parser and storage regression tests
 - `src/App.jsx` — renders the dashboard component
 - `src/main.jsx` — React entry point
 
@@ -50,4 +55,31 @@ The trainer intake parser is tolerant of common real-world note styles, includin
 - shorthand like `3x10`, `25 lbs 4x8`, `bodyweight`, and band colors
 - loose section headers like `Warm Up`, `Circuit`, `Finisher`, or `Upper`
 
-Parsed workouts are stored in local browser storage so imported sessions persist between reloads.
+Parsed workouts are stored in a versioned local browser store so imported sessions persist between reloads. Older import/edit overlays are migrated into one canonical workout list per client. Imports with the same workout number and date are reported as duplicates or conflicts instead of silently overwriting existing data.
+
+The canonical workout record keeps:
+
+- a stable workout ID and ISO performance date
+- the original trainer note
+- normalized sections and exercise lines
+- source and parser-confidence metadata
+- edit revision history for restoring the previous version
+
+## Tests
+
+```bash
+npm test
+```
+
+The regression suite covers date recognition, set shorthand, timed exercises, section/exercise classification, client isolation, legacy storage migration, and import conflict behavior.
+
+## Exercise Catalog Reference
+
+Exercise recognition cross-references the [Courage Corner exercise catalog](https://www.couragecornerny.com/exercise-catalog). The local snapshot normalizes capitalization, pluralization, common shorthand, and known spelling variants while retaining:
+
+- the trainer’s original exercise wording
+- the catalog’s canonical movement name
+- every equipment/category context where the movement appears
+- match type and confidence
+
+Catalog misses are allowed because trainer notes can contain client-specific variations that are not published on the site.

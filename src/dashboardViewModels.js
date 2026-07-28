@@ -1,9 +1,10 @@
-const CURRENT_YEAR = 2026;
+import { getDateTimestamp } from "./workoutParser.js";
+
 const DAY_IN_MS = 24 * 60 * 60 * 1000;
 
 function toTimestamp(dateValue) {
   if (!dateValue) return null;
-  const timestamp = new Date(`${CURRENT_YEAR}/${dateValue}`).getTime();
+  const timestamp = getDateTimestamp(dateValue);
   return Number.isFinite(timestamp) ? timestamp : null;
 }
 
@@ -378,19 +379,21 @@ export function buildCycleInsights(dashboardData, weeklyTargets) {
 }
 
 export function buildTrainerPreviewModel(previewStructuredWorkouts, existingWorkouts = []) {
-  const existingByDate = new Set(existingWorkouts.map((workout) => workout.date));
+  const existingByDate = new Set(existingWorkouts.map((workout) => workout.performedOn || workout.date));
   const existingByWorkoutNumber = new Set(existingWorkouts.map((workout) => workout.workout));
   const cards = previewStructuredWorkouts.map((workout) => {
     const exerciseCount = workout.exercises.length;
     const generalCircuitCount = workout.circuits.filter((circuit) => circuit.name === "General").length;
     const detailGaps = workout.exercises.filter((exercise) => exercise.totalSets === 0 || exercise.variations.every((variation) => !variation.summary || variation.summary.toLowerCase().includes("notes logged") || variation.summary.includes("—"))).length;
-    const duplicateDate = existingByDate.has(workout.date);
+    const catalogMatchCount = workout.exercises.filter((exercise) => exercise.catalogMatch).length;
+    const duplicateDate = existingByDate.has(workout.performedOn || workout.date);
     const duplicateWorkoutNumber = existingByWorkoutNumber.has(workout.workout);
     const topGroups = getTopGroupsFromExercises(workout.exercises, 3);
     const warnings = [];
 
     if (generalCircuitCount > 0) warnings.push(`${generalCircuitCount} section${generalCircuitCount === 1 ? " uses" : "s use"} a generic heading`);
     if (detailGaps > 0) warnings.push(`${detailGaps} exercise line${detailGaps === 1 ? " is" : "s are"} thin on set detail`);
+    if (workout.parseWarnings?.length) warnings.push(...workout.parseWarnings);
     if (duplicateDate) warnings.push("Date already exists in the dashboard");
     if (duplicateWorkoutNumber) warnings.push("Workout number already exists in the dashboard");
 
@@ -402,6 +405,8 @@ export function buildTrainerPreviewModel(previewStructuredWorkouts, existingWork
       workout,
       exerciseCount,
       parsedSetCount: workout.totalSets,
+      catalogMatchCount,
+      catalogCoveragePercent: exerciseCount > 0 ? roundPercent((catalogMatchCount / exerciseCount) * 100) : 0,
       sectionCount: workout.circuits.length,
       topGroups,
       warnings,

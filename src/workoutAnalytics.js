@@ -1,4 +1,4 @@
-import { dedupeWorkouts, formatDateLabel, groupBy, normalizeText, parseExerciseItem } from "./workoutParser";
+import { dedupeWorkouts, formatDateLabel, getDateTimestamp, groupBy, normalizeText, parseExerciseItem } from "./workoutParser.js";
 
 function normalizeImpactGroupKeys(groupKeys) {
   if (!Array.isArray(groupKeys)) return [];
@@ -70,13 +70,16 @@ export function buildDashboardData(workoutList, options = {}) {
         workoutNumber: workout.workout,
         workoutTitle: workout.title,
         date: workout.date,
-        dateLabel: formatDateLabel(workout.date),
-        timestamp: new Date(`2026/${workout.date}`).getTime(),
+        dateLabel: formatDateLabel(workout.performedOn || workout.date),
+        timestamp: getDateTimestamp(workout.performedOn || workout.date),
         workoutIndex,
         circuitName: circuit.name,
         circuitIndex,
         itemIndex,
-      })).map((exercise) => applyExerciseImpactOverride(exercise, exerciseImpactOverrides[exercise.movementKey]));
+      })).map((exercise) => applyExerciseImpactOverride(
+        exercise,
+        exerciseImpactOverrides[exercise.movementKey] ?? exerciseImpactOverrides[exercise.legacyMovementKey],
+      ));
       return {
         ...circuit,
         exercises,
@@ -87,8 +90,8 @@ export function buildDashboardData(workoutList, options = {}) {
     return {
       ...workout,
       workoutIndex,
-      dateLabel: formatDateLabel(workout.date),
-      timestamp: new Date(`2026/${workout.date}`).getTime(),
+      dateLabel: formatDateLabel(workout.performedOn || workout.date),
+      timestamp: getDateTimestamp(workout.performedOn || workout.date),
       circuits,
       exercises: circuits.flatMap((circuit) => circuit.exercises),
       totalSets: circuits.reduce((sum, circuit) => sum + circuit.totalSets, 0),
@@ -112,6 +115,7 @@ export function buildDashboardData(workoutList, options = {}) {
         name: first.movementLabel,
         exampleExerciseName: first.name,
         taxonomy: first.taxonomy,
+        catalogMatch: first.catalogMatch,
         sessionCount: sortedRecords.length,
         totalSets: sortedRecords.reduce((sum, record) => sum + record.totalSets, 0),
         totalVolume: sortedRecords.reduce((sum, record) => sum + record.totalVolume, 0),
@@ -164,6 +168,7 @@ export function buildDashboardData(workoutList, options = {}) {
       exampleExerciseName: history.exampleExerciseName,
       family: history.taxonomy.family,
       group: history.taxonomy.group,
+      catalogMatch: history.catalogMatch,
       primaryImpactKeys: history.impactProfile?.primaryKeys ?? [`${history.taxonomy.family}::${history.taxonomy.group}`],
       secondaryImpactKeys: history.impactProfile?.secondaryKeys ?? [],
       sessionCount: history.sessionCount,

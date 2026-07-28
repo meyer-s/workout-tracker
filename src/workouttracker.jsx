@@ -31,9 +31,20 @@ import {
   insightTones,
 } from "./dashboardComponents.jsx";
 import { buildDashboardData as buildAnalyticsData } from "./workoutAnalytics";
-import { dedupeWorkouts as dedupeWorkoutList, parseTrainerWorkoutNotes as parseTrainerNotes, taxonomyRules as parserTaxonomyRules } from "./workoutParser";
+import { dedupeWorkouts as dedupeWorkoutList, getWorkoutNaturalKey, parseTrainerWorkoutNotes as parseTrainerNotes, sanitizeWorkout as sanitizeCanonicalWorkout, taxonomyRules as parserTaxonomyRules } from "./workoutParser";
 import { createEmptyCircuitDraft, createWorkoutDraft, getWorkoutKey, parseWorkoutDraft } from "./workoutEditor";
-import { createBlankClient, createSeedClient, normalizeClientStore, updateClientRecord } from "./clientStore";
+import {
+  CLIENT_STORE_STORAGE_KEY,
+  LEGACY_CLIENT_STORE_STORAGE_KEY,
+  LEGACY_EDITED_WORKOUT_STORAGE_KEY,
+  LEGACY_TRAINER_IMPORT_STORAGE_KEY,
+  createBlankClient,
+  createSeedClient,
+  mergeImportedWorkouts,
+  normalizeClientStore,
+  serializeClientStore,
+  updateClientRecord,
+} from "./clientStore";
 
 const DEFAULT_CALORIE_THRESHOLD_PERCENT = 40;
 const DEFAULT_ZONE_THRESHOLD_PERCENT = 90;
@@ -548,11 +559,8 @@ const workouts = [
   },
 ];
 
-const TRAINER_IMPORT_STORAGE_KEY = "workout-tracker-imported-workouts-v1";
-const EDITED_WORKOUT_STORAGE_KEY = "workout-tracker-edited-workouts-v1";
-const CLIENT_STORE_STORAGE_KEY = "workout-tracker-clients-v1";
 // Raw trainer notes — the original source text for all seed workouts.
-// Stored on the seed client for audit / re-import validation.
+// Displayed as an intake example; it is not duplicated into persisted client state.
 const trainerNotesExample = `WORKOUT # 1 (2/26)
 
 Strength Circuit # 1 (2x)
@@ -2092,16 +2100,16 @@ function parseImpactGroupKey(groupKey) {
 }
 
 export default function TrainingLogDashboard() {
-  const seedClient = useMemo(() => createSeedClient({ seedWorkouts: workouts, seedWeeklyTargets: weeklyTargets, trainerNotesExample }), []);
+  const seedClient = useMemo(() => createSeedClient({ seedWorkouts: workouts, seedWeeklyTargets: weeklyTargets }), []);
   const [query, setQuery] = useState("");
   const [activeTab, setActiveTab] = useState("overview");
   const [viewportWidth, setViewportWidth] = useState(() => (typeof window === "undefined" ? 1440 : window.innerWidth));
   const [clients, setClients] = useState([seedClient]);
   const [activeClientId, setActiveClientId] = useState(seedClient.id);
+  const [isStoreHydrated, setIsStoreHydrated] = useState(false);
   const [newClientName, setNewClientName] = useState("");
   const [isClientAddMode, setIsClientAddMode] = useState(false);
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
-  const [trainerNotes, setTrainerNotes] = useState("");
   const [previewWorkouts, setPreviewWorkouts] = useState([]);
   const [intakeError, setIntakeError] = useState("");
   const [intakeMessage, setIntakeMessage] = useState("");
@@ -2125,59 +2133,74 @@ export default function TrainingLogDashboard() {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
+    const readJsonArray = (storageKey) => {
+      try {
+        const raw = window.localStorage.getItem(storageKey);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
+
     try {
-      const stored = window.localStorage.getItem(CLIENT_STORE_STORAGE_KEY);
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        const normalizedClients = normalizeClientStore(parsed, seedClient);
-        setClients(normalizedClients);
-        setActiveClientId(normalizedClients[0]?.id ?? seedClient.id);
-        return;
+      const storedV2 = window.localStorage.getItem(CLIENT_STORE_STORAGE_KEY);
+      const storedV1 = window.localStorage.getItem(LEGACY_CLIENT_STORE_STORAGE_KEY);
+      let parsedStore = null;
+
+      if (storedV2) {
+        try {
+          parsedStore = JSON.parse(storedV2);
+        } catch {
+          const recoveryKey = `${CLIENT_STORE_STORAGE_KEY}-recovery-${Date.now()}`;
+          window.localStorage.setItem(recoveryKey, storedV2);
+          window.localStorage.removeItem(CLIENT_STORE_STORAGE_KEY);
+          setClientMessage("The saved data was unreadable, so a recovery copy was preserved and the seed archive was loaded.");
+        }
       }
 
-      const legacyImported = (() => {
+      if (!parsedStore && storedV1) {
         try {
-          const raw = window.localStorage.getItem(TRAINER_IMPORT_STORAGE_KEY);
-          const parsed = raw ? JSON.parse(raw) : [];
-          return Array.isArray(parsed) ? dedupeWorkoutList(parsed) : [];
+          parsedStore = JSON.parse(storedV1);
         } catch {
-          return [];
+          parsedStore = null;
         }
-      })();
-      const legacyEdits = (() => {
-        try {
-          const raw = window.localStorage.getItem(EDITED_WORKOUT_STORAGE_KEY);
-          const parsed = raw ? JSON.parse(raw) : [];
-          return Array.isArray(parsed) ? parsed.filter((entry) => entry?.workout && entry?.originalKey).map((entry) => ({ originalKey: String(entry.originalKey), workout: entry.workout })) : [];
-        } catch {
-          return [];
-        }
-      })();
+      }
 
-      const migratedSeed = {
-        ...seedClient,
-        importedWorkouts: legacyImported,
-        editedWorkoutRecords: legacyEdits,
-      };
-      setClients([migratedSeed]);
-      setActiveClientId(migratedSeed.id);
-    } catch {
-      window.localStorage.removeItem(CLIENT_STORE_STORAGE_KEY);
+      if (!parsedStore) {
+        parsedStore = [{
+          ...seedClient,
+          importedWorkouts: readJsonArray(LEGACY_TRAINER_IMPORT_STORAGE_KEY),
+          editedWorkoutRecords: readJsonArray(LEGACY_EDITED_WORKOUT_STORAGE_KEY),
+        }];
+      }
+
+      const normalizedStore = normalizeClientStore(parsedStore, seedClient);
+      setClients(normalizedStore.clients);
+      setActiveClientId(normalizedStore.activeClientId);
+    } catch (error) {
+      setClients([seedClient]);
+      setActiveClientId(seedClient.id);
+      setClientMessage(`Saved data could not be loaded: ${error instanceof Error ? error.message : "unknown storage error"}`);
+    } finally {
+      setIsStoreHydrated(true);
     }
   }, [seedClient]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    window.localStorage.setItem(CLIENT_STORE_STORAGE_KEY, JSON.stringify(clients));
-  }, [clients]);
+    if (typeof window === "undefined" || !isStoreHydrated) return;
+    try {
+      window.localStorage.setItem(CLIENT_STORE_STORAGE_KEY, serializeClientStore(clients, activeClientId));
+    } catch (error) {
+      setClientMessage(`Changes are in memory but could not be saved: ${error instanceof Error ? error.message : "browser storage is unavailable"}`);
+    }
+  }, [activeClientId, clients, isStoreHydrated]);
 
   const activeClient = useMemo(() => clients.find((client) => client.id === activeClientId) ?? clients[0] ?? seedClient, [clients, activeClientId, seedClient]);
-  const importedWorkouts = activeClient?.importedWorkouts ?? [];
-  const editedWorkoutRecords = activeClient?.editedWorkoutRecords ?? [];
+  const trainerNotes = activeClient?.trainerNotes ?? "";
   const exerciseImpactOverrides = activeClient?.exerciseImpactOverrides ?? {};
-  const activeSeedWorkouts = activeClient?.usesSeedData ? workouts : activeClient?.workouts ?? [];
   const activeWeeklyTargets = useMemo(() => {
-    const sourceTargets = activeClient?.weeklyTargets?.length ? activeClient.weeklyTargets : activeClient?.usesSeedData ? weeklyTargets : [];
+    const sourceTargets = activeClient?.weeklyTargets ?? [];
     return sourceTargets.map((week, index) => ({
       week: Number(week?.week ?? index + 1),
       calories: Number(week?.calories ?? 0) || 0,
@@ -2193,8 +2216,6 @@ export default function TrainingLogDashboard() {
   }, [activeClient]);
 
   useEffect(() => {
-    const defaultNotes = activeClient?.trainerNotes && activeClient.trainerNotes !== trainerNotesExample ? activeClient.trainerNotes : "";
-    setTrainerNotes(defaultNotes);
     setPreviewWorkouts([]);
     setIntakeError("");
     setIntakeMessage("");
@@ -2202,14 +2223,6 @@ export default function TrainingLogDashboard() {
     setEditingDraft(null);
     setWorkoutEditError("");
   }, [activeClient?.id]);
-
-  useEffect(() => {
-    if (!activeClient || trainerNotes === activeClient.trainerNotes) return;
-    setClients((current) => updateClientRecord(current, activeClient.id, (client) => ({
-      ...client,
-      trainerNotes,
-    })));
-  }, [activeClient, trainerNotes]);
 
   const totalCalories = activeWeeklyTargets.reduce((sum, week) => sum + week.calories, 0);
   const avgCalories = activeWeeklyTargets.length > 0 ? Math.round(totalCalories / activeWeeklyTargets.length) : 0;
@@ -2223,11 +2236,7 @@ export default function TrainingLogDashboard() {
     setClients((current) => updateClientRecord(current, activeClient.id, updater));
   };
 
-  const mergedWorkouts = useMemo(() => {
-    const overriddenKeys = new Set(editedWorkoutRecords.map((entry) => entry.originalKey));
-    const baseWorkouts = dedupeWorkoutList([...activeSeedWorkouts, ...importedWorkouts]).filter((workout) => !overriddenKeys.has(getWorkoutKey(workout)));
-    return dedupeWorkoutList([...baseWorkouts, ...editedWorkoutRecords.map((entry) => entry.workout)]);
-  }, [activeSeedWorkouts, editedWorkoutRecords, importedWorkouts]);
+  const mergedWorkouts = useMemo(() => dedupeWorkoutList(activeClient?.workouts ?? []), [activeClient?.workouts]);
   const dashboardData = useMemo(() => buildAnalyticsData(mergedWorkouts, { exerciseImpactOverrides }), [mergedWorkouts, exerciseImpactOverrides]);
   const { structuredWorkouts, exerciseHistories, taxonomySummary, exerciseIndex, repeatedExercises, topGrowthLeaders, totalParsedSets, dominantGroup } = dashboardData;
   const previewStructuredWorkouts = useMemo(() => buildAnalyticsData(previewWorkouts).structuredWorkouts, [previewWorkouts]);
@@ -2235,7 +2244,11 @@ export default function TrainingLogDashboard() {
   const cycleInsights = useMemo(() => buildCycleInsights(dashboardData, activeWeeklyTargets), [dashboardData, activeWeeklyTargets]);
   const taxonomyInsights = useMemo(() => buildTaxonomyInsights(dashboardData), [dashboardData]);
   const trainerPreviewModel = useMemo(() => buildTrainerPreviewModel(previewStructuredWorkouts, structuredWorkouts), [previewStructuredWorkouts, structuredWorkouts]);
-  const editRecordLookup = useMemo(() => new Map(editedWorkoutRecords.map((entry) => [getWorkoutKey(entry.workout), entry])), [editedWorkoutRecords]);
+  const editRecordLookup = useMemo(() => new Map(
+    structuredWorkouts
+      .filter((workout) => (workout.revisionHistory?.length ?? 0) > 0)
+      .map((workout) => [getWorkoutKey(workout), workout]),
+  ), [structuredWorkouts]);
 
   const filteredWorkouts = useMemo(() => {
     if (!query.trim()) return structuredWorkouts;
@@ -2338,14 +2351,27 @@ export default function TrainingLogDashboard() {
       setPreviewWorkouts([]);
       return;
     }
+    const mergeResult = mergeImportedWorkouts(activeClient?.workouts ?? [], result.workouts);
     updateActiveClient((client) => ({
       ...client,
-      importedWorkouts: dedupeWorkoutList([...(client.importedWorkouts ?? []), ...result.workouts]),
+      workouts: mergeResult.workouts,
       trainerNotes,
     }));
     setPreviewWorkouts(result.workouts);
-    setIntakeError("");
-    setIntakeMessage(`Imported ${result.workouts.length} workout${result.workouts.length === 1 ? "" : "s"} into the dashboard.`);
+    if (mergeResult.conflicts.length > 0) {
+      const conflictLabels = mergeResult.conflicts
+        .map(({ incoming }) => `Workout ${incoming.workout} on ${incoming.date}`)
+        .join(", ");
+      setIntakeError(`${conflictLabels} already exist with different data and were not overwritten. Edit the existing workout or change the imported number/date.`);
+    } else {
+      setIntakeError("");
+    }
+    const importParts = [
+      `${mergeResult.added.length} added`,
+      mergeResult.duplicates.length > 0 ? `${mergeResult.duplicates.length} already imported` : "",
+      mergeResult.conflicts.length > 0 ? `${mergeResult.conflicts.length} conflict${mergeResult.conflicts.length === 1 ? "" : "s"} skipped` : "",
+    ].filter(Boolean);
+    setIntakeMessage(`Import complete: ${importParts.join(" · ")}.`);
   };
 
   const beginWorkoutEdit = (workout) => {
@@ -2396,15 +2422,42 @@ export default function TrainingLogDashboard() {
       setWorkoutEditMessage("");
       return;
     }
+    const conflictingWorkout = structuredWorkouts.find((workout) => (
+      getWorkoutKey(workout) !== editingWorkoutKey
+      && getWorkoutNaturalKey(workout) === getWorkoutNaturalKey(result.workout)
+    ));
+    if (conflictingWorkout) {
+      setWorkoutEditError(`Workout ${conflictingWorkout.workout} on ${conflictingWorkout.date} already uses that number and date.`);
+      setWorkoutEditMessage("");
+      return;
+    }
+    const now = new Date().toISOString();
+    const previousSnapshot = sanitizeCanonicalWorkout({
+      ...existingWorkout,
+      revisionHistory: [],
+    }, fallbackNumber);
+    const editedWorkout = sanitizeCanonicalWorkout({
+      ...result.workout,
+      id: existingWorkout?.id,
+      source: "manual_edit",
+      createdAt: existingWorkout?.createdAt,
+      updatedAt: now,
+      rawNote: existingWorkout?.rawNote,
+      sourceConfidence: existingWorkout?.sourceConfidence,
+      parseWarnings: existingWorkout?.parseWarnings,
+      revisionHistory: [
+        ...(existingWorkout?.revisionHistory ?? []),
+        { updatedAt: now, workout: previousSnapshot },
+      ],
+    }, fallbackNumber);
     updateActiveClient((client) => ({
       ...client,
-      editedWorkoutRecords: [
-        ...(client.editedWorkoutRecords ?? []).filter((entry) => entry.originalKey !== editingWorkoutKey),
-        { originalKey: editingWorkoutKey, workout: result.workout },
-      ],
+      workouts: (client.workouts ?? []).map((workout) => (
+        getWorkoutKey(workout) === editingWorkoutKey ? editedWorkout : workout
+      )),
     }));
     setWorkoutEditError("");
-    setWorkoutEditMessage(`Saved edits for Workout ${result.workout.workout} · ${result.workout.date}.`);
+    setWorkoutEditMessage(`Saved edits for Workout ${editedWorkout.workout} · ${editedWorkout.date}.`);
     setEditingWorkoutKey("");
     setEditingDraft(null);
   };
@@ -2412,12 +2465,23 @@ export default function TrainingLogDashboard() {
   const revertWorkoutEdit = (workout) => {
     const editRecord = editRecordLookup.get(getWorkoutKey(workout));
     if (!editRecord) return;
+    const revisionHistory = editRecord.revisionHistory ?? [];
+    const latestRevision = revisionHistory[revisionHistory.length - 1];
+    if (!latestRevision?.workout) return;
+    const restoredWorkout = sanitizeCanonicalWorkout({
+      ...latestRevision.workout,
+      id: editRecord.id,
+      revisionHistory: revisionHistory.slice(0, -1),
+      updatedAt: new Date().toISOString(),
+    }, editRecord.workout);
     updateActiveClient((client) => ({
       ...client,
-      editedWorkoutRecords: (client.editedWorkoutRecords ?? []).filter((entry) => entry.originalKey !== editRecord.originalKey),
+      workouts: (client.workouts ?? []).map((candidate) => (
+        getWorkoutKey(candidate) === getWorkoutKey(editRecord) ? restoredWorkout : candidate
+      )),
     }));
-    setWorkoutEditMessage(`Reverted edits for ${workout.title}.`);
-    if (editingWorkoutKey === editRecord.originalKey) cancelWorkoutEdit();
+    setWorkoutEditMessage(`Restored the previous version of ${workout.title}.`);
+    if (editingWorkoutKey === getWorkoutKey(editRecord)) cancelWorkoutEdit();
   };
 
   const handleClientSelectionChange = (nextValue) => {
@@ -2958,7 +3022,7 @@ export default function TrainingLogDashboard() {
                           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                             {editRecord ? <span style={{ display: "inline-flex", alignItems: "center", borderRadius: 999, padding: "7px 11px", border: `1px solid ${theme.border}`, background: theme.accentSoft, color: theme.accentStrong, fontSize: 12, fontWeight: 700 }}>Edited</span> : null}
                             <button type="button" onClick={() => beginWorkoutEdit(workout)} style={{ border: `1px solid ${theme.border}`, background: theme.surfaceStrong, borderRadius: 12, padding: "10px 14px", cursor: "pointer", fontWeight: 600, color: theme.text }}>{isEditing ? "Editing" : "Edit workout"}</button>
-                            {editRecord ? <button type="button" onClick={() => revertWorkoutEdit(workout)} style={{ border: `1px solid ${theme.border}`, background: theme.surface, borderRadius: 12, padding: "10px 14px", cursor: "pointer", fontWeight: 600, color: theme.textSoft }}>Restore original</button> : null}
+                            {editRecord ? <button type="button" onClick={() => revertWorkoutEdit(workout)} style={{ border: `1px solid ${theme.border}`, background: theme.surface, borderRadius: 12, padding: "10px 14px", cursor: "pointer", fontWeight: 600, color: theme.textSoft }}>Restore previous</button> : null}
                           </div>
                         </div>
 
@@ -3017,6 +3081,7 @@ export default function TrainingLogDashboard() {
                                       <div>
                                         <div style={{ fontWeight: 700, color: theme.text }}>{exercise.movementLabel}</div>
                                         <div style={{ fontSize: 13, color: theme.textSoft, marginTop: 4 }}>{exercise.name}</div>
+                                        {exercise.catalogMatch ? <div style={{ fontSize: 11, color: theme.accentStrong, marginTop: 5, fontWeight: 700 }}>Catalog match · {exercise.catalogMatch.canonicalName}</div> : null}
                                         {exercise.trend?.previousDateLabel ? <div style={{ fontSize: 12, color: theme.textMuted, marginTop: 4 }}>Compared with {exercise.trend.previousDateLabel}</div> : <div style={{ fontSize: 12, color: theme.textMuted, marginTop: 4 }}>First appearance in the current log</div>}
                                       </div>
                                       <GroupBadge family={exercise.taxonomy.family} group={exercise.taxonomy.group} compact />
@@ -3046,13 +3111,14 @@ export default function TrainingLogDashboard() {
             <div style={{ maxHeight: 720, overflow: "auto", paddingRight: 4 }}>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 12 }}>
                 {exerciseIndex
-                  .filter((exercise) => !query.trim() || normalizeText(`${exercise.name} ${exercise.family} ${exercise.group} ${exercise.exampleExerciseName}`).includes(normalizeText(query)))
+                  .filter((exercise) => !query.trim() || normalizeText(`${exercise.name} ${exercise.family} ${exercise.group} ${exercise.exampleExerciseName} ${exercise.catalogMatch?.contexts?.map((context) => `${context.equipment} ${context.category} ${context.subcategory ?? ""}`).join(" ") ?? ""}`).includes(normalizeText(query)))
                   .map((exercise) => {
                     const selection = getExerciseImpactSelection(exercise);
                     return (
                       <div key={exercise.canonicalName} style={{ border: `1px solid ${theme.border}`, borderRadius: 16, padding: 14, display: "grid", gap: 10, background: theme.surfaceStrong }}>
                         <div style={{ fontWeight: 600, color: theme.text }}>{exercise.name}</div>
                         <div style={{ fontSize: 13, color: theme.textSoft }}>{exercise.exampleExerciseName}</div>
+                        {exercise.catalogMatch ? <div style={{ fontSize: 12, color: theme.accentStrong, fontWeight: 700 }}>Courage Corner catalog · {exercise.catalogMatch.contexts.map((context) => context.equipment).join(" / ")}</div> : null}
                         <GroupBadge family={exercise.family} group={exercise.group} />
                         <div style={{ fontSize: 13, color: theme.textMuted }}>{exercise.sessionCount} session{exercise.sessionCount === 1 ? "" : "s"}</div>
 
@@ -3116,7 +3182,7 @@ export default function TrainingLogDashboard() {
           </SectionCard>
         )}
 
-        {activeTab === "intake" && <div ref={intakeSectionRef} style={{ display: "grid", gap: 18 }}><SectionCard title="Trainer note intake" subtitle={`Paste coach notes for ${activeClient?.name}, preview the parse, and merge them into this client's dashboard.`}><div style={intakeSplitStyle}><div style={{ display: "grid", gap: 12 }}><textarea value={trainerNotes} onChange={(event) => setTrainerNotes(event.target.value)} placeholder="Paste or Type Notes Here" spellCheck={false} style={{ width: "100%", minHeight: isMobile ? 320 : 420, resize: "vertical", padding: 14, borderRadius: 14, border: `1px solid ${theme.border}`, background: theme.surfaceStrong, color: theme.text, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 13, lineHeight: 1.6, boxSizing: "border-box" }} /><div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}><button type="button" onClick={previewTrainerNotes} style={{ border: `1px solid ${theme.border}`, background: theme.surface, borderRadius: 12, padding: "10px 14px", cursor: "pointer", fontWeight: 600, color: theme.text }}>Preview parse</button><button type="button" onClick={importTrainerNotes} style={{ border: `1px solid ${theme.borderStrong}`, background: theme.accent, color: "#f4f6f1", borderRadius: 12, padding: "10px 14px", cursor: "pointer", fontWeight: 600 }}>Import workouts</button></div>{intakeError ? <div style={{ border: "1px solid #d5c5c0", background: "#e8ddda", color: "#7e645e", borderRadius: 12, padding: 12 }}>{intakeError}</div> : null}{intakeMessage ? <div style={{ border: "1px solid #c2cec0", background: "#d9e4d7", color: "#567053", borderRadius: 12, padding: 12 }}>{intakeMessage}</div> : null}</div><div style={{ border: `1px solid ${theme.border}`, borderRadius: 16, padding: 18, background: theme.surfaceStrong, display: "grid", gap: 12 }}><div style={{ fontSize: 14, fontWeight: 700, color: theme.text }}>Flexible parser cues</div><div style={{ fontSize: 13, color: theme.textSoft, lineHeight: 1.65 }}>The parser handles loose headers, shorthand like `3x10`, unbulleted exercise rows, and section labels like `Warm Up`, `Circuit`, or `Finisher`.</div><pre style={{ margin: 0, whiteSpace: "pre-wrap", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12, lineHeight: 1.6, color: theme.textSoft }}>{trainerNotesExample}</pre></div></div></SectionCard><SectionCard title="Parsed preview" subtitle="Review confidence, structure, and flagged items before importing.">{previewStructuredWorkouts.length === 0 ? <div style={{ color: theme.textSoft }}>No preview yet. Paste notes and click `Preview parse`.</div> : <div style={{ display: "grid", gap: 18 }}><div style={{ display: "grid", gridTemplateColumns: `repeat(auto-fit, minmax(${isMobile ? 180 : 220}px, 1fr))`, gap: 14 }}><InsightStatCard label="Previewed workouts" value={previewStructuredWorkouts.length} subtitle={`${trainerPreviewModel.totalWarnings} flagged review item${trainerPreviewModel.totalWarnings === 1 ? "" : "s"}`} tone={trainerPreviewModel.totalWarnings > 0 ? "warning" : "positive"} /><InsightStatCard label="Average confidence" value={`${trainerPreviewModel.averageConfidenceScore}%`} subtitle="Higher scores reflect cleaner structure and fewer review flags" tone={trainerPreviewModel.averageConfidenceScore >= 80 ? "positive" : trainerPreviewModel.averageConfidenceScore >= 55 ? "neutral" : "warning"} /><InsightStatCard label="Existing workouts" value={structuredWorkouts.length} subtitle="Used to flag duplicate dates or workout numbers" tone="neutral" /></div>{trainerPreviewModel.cards.map((card) => <div key={card.id} style={{ border: `1px solid ${theme.border}`, borderRadius: 18, padding: 18, background: theme.surfaceStrong, display: "grid", gap: 14 }}><div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "flex-start" }}><div style={{ display: "grid", gap: 4 }}><div style={{ fontWeight: 700, color: theme.text }}>Workout {card.workout.workout} · {card.workout.dateLabel}</div><div style={{ color: theme.textSoft }}>{card.workout.title}</div><div style={{ fontSize: 13, color: theme.textMuted }}>{card.summary}</div></div><ConfidenceBadge level={card.confidence} score={card.score} /></div><div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><MetricChip label="Sections" value={card.sectionCount} /><MetricChip label="Exercises" value={card.exerciseCount} /><MetricChip label="Parsed sets" value={card.parsedSetCount} /></div><div style={{ display: "grid", gap: 8 }}><div style={{ fontSize: 13, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.4, color: theme.textMuted }}>Likely focus</div><div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{card.topGroups.length > 0 ? card.topGroups.map((group) => <GroupBadge key={`${card.id}-${group.family}-${group.group}`} family={group.family} group={group.group} />) : <span style={{ color: theme.textSoft, fontSize: 13 }}>No focus groups detected.</span>}</div></div><div style={{ display: "grid", gap: 8 }}>{card.warnings.length > 0 ? card.warnings.map((warning) => <div key={`${card.id}-${warning}`} style={{ border: `1px solid ${insightTones.warning.border}`, borderRadius: 12, padding: 12, background: insightTones.warning.background, color: insightTones.warning.accent, fontSize: 13 }}>{warning}</div>) : <div style={{ border: `1px solid ${insightTones.positive.border}`, borderRadius: 12, padding: 12, background: insightTones.positive.background, color: insightTones.positive.accent, fontSize: 13 }}>No review flags. Ready to import.</div>}</div><div style={{ display: "grid", gridTemplateColumns: `repeat(auto-fit, minmax(${isMobile ? 180 : 220}px, 1fr))`, gap: 12 }}>{card.workout.circuits.map((circuit, circuitIndex) => <div key={`${card.id}-${circuit.name}-${circuitIndex}`} style={{ border: `1px solid ${theme.border}`, borderRadius: 14, padding: 14, background: theme.surface }}><div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}><div style={{ fontWeight: 600, color: theme.text }}>{circuit.name}</div><div style={{ fontSize: 12, color: theme.textMuted }}>{circuit.exercises.length} items</div></div><div style={{ marginTop: 8, display: "grid", gap: 6 }}>{circuit.exercises.slice(0, 3).map((exercise) => <div key={exercise.id} style={{ fontSize: 13, color: theme.textSoft }}>{exercise.movementLabel}</div>)}{circuit.exercises.length > 3 ? <div style={{ fontSize: 12, color: theme.textMuted }}>+{circuit.exercises.length - 3} more</div> : null}</div></div>)}</div></div>)}</div>}</SectionCard></div>}
+        {activeTab === "intake" && <div ref={intakeSectionRef} style={{ display: "grid", gap: 18 }}><SectionCard title="Trainer note intake" subtitle={`Paste coach notes for ${activeClient?.name}, preview the parse, and merge them into this client's dashboard.`}><div style={intakeSplitStyle}><div style={{ display: "grid", gap: 12 }}><textarea value={trainerNotes} onChange={(event) => updateActiveClient((client) => ({ ...client, trainerNotes: event.target.value }))} placeholder="Paste or Type Notes Here" spellCheck={false} style={{ width: "100%", minHeight: isMobile ? 320 : 420, resize: "vertical", padding: 14, borderRadius: 14, border: `1px solid ${theme.border}`, background: theme.surfaceStrong, color: theme.text, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 13, lineHeight: 1.6, boxSizing: "border-box" }} /><div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}><button type="button" onClick={previewTrainerNotes} style={{ border: `1px solid ${theme.border}`, background: theme.surface, borderRadius: 12, padding: "10px 14px", cursor: "pointer", fontWeight: 600, color: theme.text }}>Preview parse</button><button type="button" onClick={importTrainerNotes} style={{ border: `1px solid ${theme.borderStrong}`, background: theme.accent, color: "#f4f6f1", borderRadius: 12, padding: "10px 14px", cursor: "pointer", fontWeight: 600 }}>Import workouts</button></div>{intakeError ? <div style={{ border: "1px solid #d5c5c0", background: "#e8ddda", color: "#7e645e", borderRadius: 12, padding: 12 }}>{intakeError}</div> : null}{intakeMessage ? <div style={{ border: "1px solid #c2cec0", background: "#d9e4d7", color: "#567053", borderRadius: 12, padding: 12 }}>{intakeMessage}</div> : null}</div><div style={{ border: `1px solid ${theme.border}`, borderRadius: 16, padding: 18, background: theme.surfaceStrong, display: "grid", gap: 12 }}><div style={{ fontSize: 14, fontWeight: 700, color: theme.text }}>Flexible parser cues</div><div style={{ fontSize: 13, color: theme.textSoft, lineHeight: 1.65 }}>The parser handles loose headers, shorthand like `3x10`, unbulleted exercise rows, and section labels like `Warm Up`, `Circuit`, or `Finisher`.</div><pre style={{ margin: 0, whiteSpace: "pre-wrap", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12, lineHeight: 1.6, color: theme.textSoft }}>{trainerNotesExample}</pre></div></div></SectionCard><SectionCard title="Parsed preview" subtitle="Review confidence, structure, catalog matches, and flagged items before importing.">{previewStructuredWorkouts.length === 0 ? <div style={{ color: theme.textSoft }}>No preview yet. Paste notes and click `Preview parse`.</div> : <div style={{ display: "grid", gap: 18 }}><div style={{ display: "grid", gridTemplateColumns: `repeat(auto-fit, minmax(${isMobile ? 180 : 220}px, 1fr))`, gap: 14 }}><InsightStatCard label="Previewed workouts" value={previewStructuredWorkouts.length} subtitle={`${trainerPreviewModel.totalWarnings} flagged review item${trainerPreviewModel.totalWarnings === 1 ? "" : "s"}`} tone={trainerPreviewModel.totalWarnings > 0 ? "warning" : "positive"} /><InsightStatCard label="Average confidence" value={`${trainerPreviewModel.averageConfidenceScore}%`} subtitle="Higher scores reflect cleaner structure and fewer review flags" tone={trainerPreviewModel.averageConfidenceScore >= 80 ? "positive" : trainerPreviewModel.averageConfidenceScore >= 55 ? "neutral" : "warning"} /><InsightStatCard label="Existing workouts" value={structuredWorkouts.length} subtitle="Used to flag duplicate dates or workout numbers" tone="neutral" /></div>{trainerPreviewModel.cards.map((card) => <div key={card.id} style={{ border: `1px solid ${theme.border}`, borderRadius: 18, padding: 18, background: theme.surfaceStrong, display: "grid", gap: 14 }}><div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "flex-start" }}><div style={{ display: "grid", gap: 4 }}><div style={{ fontWeight: 700, color: theme.text }}>Workout {card.workout.workout} · {card.workout.dateLabel}</div><div style={{ color: theme.textSoft }}>{card.workout.title}</div><div style={{ fontSize: 13, color: theme.textMuted }}>{card.summary}</div></div><ConfidenceBadge level={card.confidence} score={card.score} /></div><div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}><MetricChip label="Sections" value={card.sectionCount} /><MetricChip label="Exercises" value={card.exerciseCount} /><MetricChip label="Parsed sets" value={card.parsedSetCount} /><MetricChip label="Catalog matches" value={`${card.catalogMatchCount}/${card.exerciseCount}`} /></div><div style={{ display: "grid", gap: 8 }}><div style={{ fontSize: 13, fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.4, color: theme.textMuted }}>Likely focus</div><div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{card.topGroups.length > 0 ? card.topGroups.map((group) => <GroupBadge key={`${card.id}-${group.family}-${group.group}`} family={group.family} group={group.group} />) : <span style={{ color: theme.textSoft, fontSize: 13 }}>No focus groups detected.</span>}</div></div><div style={{ display: "grid", gap: 8 }}>{card.warnings.length > 0 ? card.warnings.map((warning) => <div key={`${card.id}-${warning}`} style={{ border: `1px solid ${insightTones.warning.border}`, borderRadius: 12, padding: 12, background: insightTones.warning.background, color: insightTones.warning.accent, fontSize: 13 }}>{warning}</div>) : <div style={{ border: `1px solid ${insightTones.positive.border}`, borderRadius: 12, padding: 12, background: insightTones.positive.background, color: insightTones.positive.accent, fontSize: 13 }}>No review flags. Ready to import.</div>}</div><div style={{ display: "grid", gridTemplateColumns: `repeat(auto-fit, minmax(${isMobile ? 180 : 220}px, 1fr))`, gap: 12 }}>{card.workout.circuits.map((circuit, circuitIndex) => <div key={`${card.id}-${circuit.name}-${circuitIndex}`} style={{ border: `1px solid ${theme.border}`, borderRadius: 14, padding: 14, background: theme.surface }}><div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}><div style={{ fontWeight: 600, color: theme.text }}>{circuit.name}</div><div style={{ fontSize: 12, color: theme.textMuted }}>{circuit.exercises.length} items</div></div><div style={{ marginTop: 8, display: "grid", gap: 6 }}>{circuit.exercises.slice(0, 3).map((exercise) => <div key={exercise.id} style={{ fontSize: 13, color: theme.textSoft }}>{exercise.movementLabel}</div>)}{circuit.exercises.length > 3 ? <div style={{ fontSize: 12, color: theme.textMuted }}>+{circuit.exercises.length - 3} more</div> : null}</div></div>)}</div></div>)}</div>}</SectionCard></div>}
 
         {activeTab === "weeks" && (
           <SectionCard title="Weekly calorie and zone targets" subtitle={`Weekly scorecards for ${activeClient?.name}, with default thresholds set at ${DEFAULT_CALORIE_THRESHOLD_PERCENT}% HR for calorie reporting and ${DEFAULT_ZONE_THRESHOLD_PERCENT}% HR for zone work unless Ryan adjusts the week.`}>
